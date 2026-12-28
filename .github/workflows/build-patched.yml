@@ -1,0 +1,39 @@
+name: Build Patched Metrolist
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Apply automix patch
+        run: git apply metrolist-automix-everywhere.patch
+
+      - name: Rename app ID and name
+        run: |
+          sed -i 's/applicationId = ".*"/applicationId = "com.metrolist.clone"/' androidApp/build.gradle.kts
+          sed -i 's/name="app_name" translatable="false">Metrolist<\/string>/name="app_name" translatable="false">Metrolist Clone<\/string>/' shared/src/commonMain/composeResources/values/strings.xml
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Build Debug APK
+        run: ./gradlew :androidApp:assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: metrolist-clone-debug
+          path: androidApp/build/outputs/apk/debug/*.apk
