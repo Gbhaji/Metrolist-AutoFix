@@ -1,0 +1,213 @@
+diff --git a/androidApp/src/main/kotlin/com/metrolist/android/playback/AndroidQueueTransitions.kt b/androidApp/src/main/kotlin/com/metrolist/android/playback/AndroidQueueTransitions.kt
+index 1229c75..51655c1 100644
+--- a/androidApp/src/main/kotlin/com/metrolist/android/playback/AndroidQueueTransitions.kt
++++ b/androidApp/src/main/kotlin/com/metrolist/android/playback/AndroidQueueTransitions.kt
+@@ -322,7 +322,7 @@ internal class AndroidQueueTransitions(
+                 snapshotFlow { player.mixingOrigin?.let(MixedPlaylists::isMixed) == true },
+                 player.shuffleEnabled,
+                 AndroidListenTogetherManager.playbackRequired,
+-            ) { mixed, shuffled, room -> mixed to (mixed && !shuffled && !room) }
++            ) { mixed, shuffled, room -> mixed to (mixed && (!shuffled || Settings.shared.automixEverywhere) && !room) }
+                 .distinctUntilChanged()
+                 .drop(1)
+                 .collect { (_, eligible) ->
+diff --git a/androidApp/src/main/kotlin/com/metrolist/android/playback/ExoPlaybackPlayer.kt b/androidApp/src/main/kotlin/com/metrolist/android/playback/ExoPlaybackPlayer.kt
+index 6a8c1fd..62b5ed1 100644
+--- a/androidApp/src/main/kotlin/com/metrolist/android/playback/ExoPlaybackPlayer.kt
++++ b/androidApp/src/main/kotlin/com/metrolist/android/playback/ExoPlaybackPlayer.kt
+@@ -440,7 +440,21 @@ class ExoPlaybackPlayer(
+     private val normalizationProcessors = WeakHashMap<ExoPlayer, NormalizationAudioProcessor>()
+     private val spliceProcessors = WeakHashMap<ExoPlayer, AutomixSpliceAudioProcessor>()
+ 
+-    override var mixingOrigin by mutableStateOf<String?>(null)
++    private var playlistMixingOrigin by mutableStateOf<String?>(null)
++
++    /**
++     * The playlist whose Mix applies to the queue. With Mix everywhere on, a queue that is not following a mixed playlist
++     * gets [MixedPlaylists.EVERYWHERE_ORIGIN], so shuffled, queued and recommended songs blend too.
++     */
++    override var mixingOrigin: String?
++        get() {
++            val playlist = playlistMixingOrigin
++            if (!Settings.shared.automixEverywhere) return playlist
++            return playlist?.takeIf(MixedPlaylists::isMixedPlaylist) ?: MixedPlaylists.EVERYWHERE_ORIGIN
++        }
++        set(value) {
++            playlistMixingOrigin = value?.takeUnless { it == MixedPlaylists.EVERYWHERE_ORIGIN }
++        }
+ 
+     private fun isMixQueue(): Boolean = mixingOrigin?.let(MixedPlaylists::isMixed) == true
+ 
+@@ -1459,7 +1473,9 @@ class ExoPlaybackPlayer(
+             completePlaybackAtEof(outgoingPositionMs)
+             return
+         }
+-        if (automixTransition?.let { target < it.fadeStartMs } == true && (isShuffleEnabled || !isMixQueue())) {
++        if (automixTransition?.let { target < it.fadeStartMs } == true &&
++            ((isShuffleEnabled && !Settings.shared.automixEverywhere) || !isMixQueue())
++        ) {
+             cancelNextInternal()
+             applyAudioPreferences()
+         }
+@@ -2750,7 +2766,7 @@ class ExoPlaybackPlayer(
+         val cancelMix =
+             automixTransition?.let {
+                 automixOutgoingKey != currentQueueEntryKey() ||
+-                    ((isShuffleEnabled || mixingOrigin == null) && getRealtimePositionMs() < it.fadeStartMs)
++                    (((isShuffleEnabled && !Settings.shared.automixEverywhere) || mixingOrigin == null) && getRealtimePositionMs() < it.fadeStartMs)
+             } == true
+         if (cancelMix ||
+             isPreloadedQueueTargetChanged(nextToken, queue.peekNext()?.id) ||
+diff --git a/androidApp/src/main/kotlin/com/metrolist/android/playback/MusicService.kt b/androidApp/src/main/kotlin/com/metrolist/android/playback/MusicService.kt
+index 38b9c18..27a0d3a 100644
+--- a/androidApp/src/main/kotlin/com/metrolist/android/playback/MusicService.kt
++++ b/androidApp/src/main/kotlin/com/metrolist/android/playback/MusicService.kt
+@@ -163,6 +163,7 @@ import com.metrolist.shared.scrobble.ScrobbleManager
+ import com.metrolist.shared.scrobble.ScrobbleSessions
+ import com.metrolist.shared.settings.AutomotiveSongPlaybackMode
+ import com.metrolist.shared.settings.BlockedContent
++import com.metrolist.shared.settings.MixedPlaylists
+ import com.metrolist.shared.settings.MusicVideoQuality
+ import com.metrolist.shared.settings.ResumeOnOpenMode
+ import com.metrolist.shared.settings.Settings
+@@ -3918,9 +3919,23 @@ class MusicService :
+ 
+     /** Background BeatWeave analysis (BPM, key, beats) of the songs in mixed playlists. */
+     val mixingAnalysis by lazy {
+-        Automix.analysisQueue(serviceScope, database.dao(), player.queueState) { song, urgent ->
+-            audioCacheManager.automixSourceFile(song, urgent = urgent)
+-        }
++        Automix
++            .analysisQueue(serviceScope, database.dao(), player.queueState) { song, urgent ->
++                audioCacheManager.automixSourceFile(song, urgent = urgent)
++            }.also { analysis ->
++                // Mix everywhere: the song after this one is analyzed the moment it is known, so it is ready before this one ends.
++                serviceScope.launch {
++                    combine(player.queueState, snapshotFlow { Settings.shared.automixEverywhere }) { state, everywhere ->
++                        if (!everywhere) {
++                            null
++                        } else {
++                            listOfNotNull(state.entries.getOrNull(state.currentIndex)?.song, state.entries.getOrNull(state.currentIndex + 1)?.song)
++                        }
++                    }.map { songs -> songs?.takeIf { it.isNotEmpty() } }
++                        .distinctUntilChanged { old, new -> old?.map { it.id } == new?.map { it.id } }
++                        .collect { songs -> songs?.let { analysis.enqueue(MixedPlaylists.EVERYWHERE_ORIGIN, it) } }
++                }
++            }
+     }
+ 
+     /** A complete local copy of [song] with its loudness gain, for the transition editor's live preview. */
+diff --git a/shared/src/commonMain/composeResources/values/strings.xml b/shared/src/commonMain/composeResources/values/strings.xml
+index e4d4b0e..358ffb4 100644
+--- a/shared/src/commonMain/composeResources/values/strings.xml
++++ b/shared/src/commonMain/composeResources/values/strings.xml
+@@ -3317,6 +3317,10 @@
+     <!-- Translators: Heading in the Mix settings, above the list of cases without a blend. -->
+     <string name="settings_mix_skipped">When songs do not blend</string>
+     <string name="settings_mix_skipped_desc">Mix needs the playlist's own order, so it does nothing while you shuffle, sort another way or play search results. It also skips video playback, live streams, songs you add to the queue, recommended songs and Listen Together.</string>
++    <!-- Translators: Switch in the Mix settings. "Mix" is the name of the feature that blends songs with DJ-style transitions. -->
++    <string name="automix_everywhere">Mix everywhere</string>
++    <!-- Translators: Supporting text beneath the Mix everywhere switch. -->
++    <string name="automix_everywhere_desc">Blend every song change, including shuffle, songs you add to the queue and recommended songs. The next song is analyzed while the current one plays. If it is not ready in time, the songs change as usual.</string>
+     <!-- Translators: Switch and dialog title allowing Mix to download songs over mobile data. "Mix" is the name of the feature that blends a playlist's songs. -->
+     <string name="automix_mobile_data">Use mobile data for Mix</string>
+     <!-- Translators: Dialog message shown when allowing Mix to use mobile data. -->
+diff --git a/shared/src/commonMain/kotlin/com/metrolist/shared/constants/PreferenceKeys.kt b/shared/src/commonMain/kotlin/com/metrolist/shared/constants/PreferenceKeys.kt
+index c2910dc..6508685 100644
+--- a/shared/src/commonMain/kotlin/com/metrolist/shared/constants/PreferenceKeys.kt
++++ b/shared/src/commonMain/kotlin/com/metrolist/shared/constants/PreferenceKeys.kt
+@@ -206,6 +206,7 @@ val DesktopStoppedDownloadIdsJsonKey = "desktopStoppedDownloadIdsJson"
+ val MixedPlaylistsJsonKey = "mixedPlaylistsJson"
+ val OfflineModeKey = "offlineMode"
+ val AutomixMobileDataKey = "automixMobileData"
++val AutomixEverywhereKey = "automixEverywhere"
+ val LastLibraryRefreshEpochKey = "lastLibraryRefreshEpoch"
+ val LastLibraryRefreshAccountKey = "lastLibraryRefreshAccount"
+ val LastRemoteLibraryItemKeysJsonKey = "lastRemoteLibraryItemKeysJson"
+diff --git a/shared/src/commonMain/kotlin/com/metrolist/shared/playback/MixingGate.kt b/shared/src/commonMain/kotlin/com/metrolist/shared/playback/MixingGate.kt
+index 49ba164..c2eec51 100644
+--- a/shared/src/commonMain/kotlin/com/metrolist/shared/playback/MixingGate.kt
++++ b/shared/src/commonMain/kotlin/com/metrolist/shared/playback/MixingGate.kt
+@@ -4,6 +4,7 @@ import com.metrolist.shared.model.PlaylistSongSort
+ import com.metrolist.shared.model.SongItem
+ import com.metrolist.shared.model.SortDirection
+ import com.metrolist.shared.settings.MixedPlaylists
++import com.metrolist.shared.settings.Settings
+ 
+ /** The playlist id to remember for a queue, or null when the list is not played in the playlist's own order (sorted, filtered, shuffled). */
+ fun mixingQueueOrigin(
+@@ -39,8 +40,10 @@ fun isMixingTransition(
+     outgoing: SongItem?,
+     incoming: SongItem,
+     isMixed: (String) -> Boolean = MixedPlaylists::isMixed,
++    everywhere: Boolean = Settings.shared.automixEverywhere,
+ ): Boolean =
+-    origin != null && !shuffled && outgoing != null && isMixed(origin) &&
++    // Mix everywhere has no use for the playlist's order or where a song came from.
++    if (everywhere) outgoing != null else origin != null && !shuffled && outgoing != null && isMixed(origin) &&
+         outgoing.isFromQueueOrigin() && incoming.isFromQueueOrigin()
+ 
+ private fun SongItem.isFromQueueOrigin(): Boolean =
+diff --git a/shared/src/commonMain/kotlin/com/metrolist/shared/settings/MixedPlaylists.kt b/shared/src/commonMain/kotlin/com/metrolist/shared/settings/MixedPlaylists.kt
+index f98e6fd..fa4552b 100644
+--- a/shared/src/commonMain/kotlin/com/metrolist/shared/settings/MixedPlaylists.kt
++++ b/shared/src/commonMain/kotlin/com/metrolist/shared/settings/MixedPlaylists.kt
+@@ -12,7 +12,14 @@ object MixedPlaylists {
+             write = { Settings.shared.mixedPlaylistsJson = it },
+         )
+ 
+-    fun isMixed(playlistId: String): Boolean = store.isMixed(playlistId)
++    /** The origin of a queue that mixes everywhere, whatever it was started from. */
++    const val EVERYWHERE_ORIGIN = "metrolist:automix-everywhere"
++
++    /** A real playlist the user turned Mix on for. */
++    fun isMixedPlaylist(playlistId: String): Boolean = store.isMixed(playlistId)
++
++    fun isMixed(playlistId: String): Boolean =
++        (playlistId == EVERYWHERE_ORIGIN && Settings.shared.automixEverywhere) || store.isMixed(playlistId)
+ 
+     fun hasAny(): Boolean = store.hasAny()
+ 
+diff --git a/shared/src/commonMain/kotlin/com/metrolist/shared/settings/Settings.kt b/shared/src/commonMain/kotlin/com/metrolist/shared/settings/Settings.kt
+index 9d81b4e..872d7cd 100644
+--- a/shared/src/commonMain/kotlin/com/metrolist/shared/settings/Settings.kt
++++ b/shared/src/commonMain/kotlin/com/metrolist/shared/settings/Settings.kt
+@@ -59,6 +59,7 @@ import com.metrolist.shared.constants.AutoBackupLastSuccessEpochKey
+ import com.metrolist.shared.constants.AutoDownloadPlaylistAdditionsKey
+ import com.metrolist.shared.constants.AutoInstallUpdatesKey
+ import com.metrolist.shared.constants.AutoPureBlackKey
++import com.metrolist.shared.constants.AutomixEverywhereKey
+ import com.metrolist.shared.constants.AutomixMobileDataKey
+ import com.metrolist.shared.constants.BlockAiSlopArtistsKey
+ import com.metrolist.shared.constants.BlockedArtistsUndoHintShownKey
+@@ -583,6 +584,9 @@ class Settings(
+         }
+ 
+     var automixMobileData by preference(AutomixMobileDataKey, false)
++
++    /** Mix every song change, including shuffle, queued songs and recommendations, not only mixed playlists played in order. */
++    var automixEverywhere by preference(AutomixEverywhereKey, false)
+     var audioOffloadFailedBuild by preference(AudioOffloadFailedBuildKey, "")
+     var sponsorBlockEnabled by preference(SponsorBlockEnabledKey, false)
+     var audioOutputDevice by preference(AudioOutputDeviceKey, "")
+diff --git a/shared/src/commonMain/kotlin/com/metrolist/shared/ui/settings/PlaybackSettingsRegistration.kt b/shared/src/commonMain/kotlin/com/metrolist/shared/ui/settings/PlaybackSettingsRegistration.kt
+index a5d3e2f..f29b3f6 100644
+--- a/shared/src/commonMain/kotlin/com/metrolist/shared/ui/settings/PlaybackSettingsRegistration.kt
++++ b/shared/src/commonMain/kotlin/com/metrolist/shared/ui/settings/PlaybackSettingsRegistration.kt
+@@ -453,6 +453,16 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
+                     ),
+                 )
+                 info("mixSkipped", stringResource(Res.string.settings_mix_skipped), stringResource(Res.string.settings_mix_skipped_desc))
++                if (host.platform == SettingsPlatform.ANDROID) {
++                    switch(
++                        id = "automixEverywhere",
++                        title = stringResource(Res.string.automix_everywhere),
++                        description = stringResource(Res.string.automix_everywhere_desc),
++                        checked = settings.automixEverywhere,
++                    ) {
++                        settings.automixEverywhere = it
++                    }
++                }
+                 // Desktop networks are never reported as mobile data.
+                 if (host.platform != SettingsPlatform.DESKTOP) {
+                     switch(
